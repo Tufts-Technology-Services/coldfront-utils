@@ -42,7 +42,8 @@ dev = [
     # coldfront.core.test_helpers.factories needs it, but coldfront does not depend on it.
     "factory-boy>=3.3.3",
     "ruff>=0.11.4",
-    "pre-commit>=4.6.2",
+    # Not on 3.10: pre-commit needs filelock, whose fixed releases need 3.11+
+    "pre-commit>=4.6.2; python_version >= '3.11'",
 ]
 
 [tool.hatch.build.targets.wheel]
