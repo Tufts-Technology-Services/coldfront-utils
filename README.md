@@ -4,11 +4,32 @@ utilities and helper functions for coldfront and coldfront plugins
 
 ## Optional extras
 
-- `ad`: needed for `coldfront_utils.util.ad_search`. It installs coldfront's `ldap` extra, which
+- `ad`: needed for `coldfront_utils.util.ad_search` and `coldfront_utils.util.hpc_access`. It installs coldfront's `ldap` extra, which
   includes python-ldap; python-ldap compiles against the OpenLDAP client libraries.
 
 ```
 coldfront-utils[ad] @ git+https://github.com/Tufts-Technology-Services/coldfront-utils.git
+```
+
+## Who has an HPC account: `coldfront_utils.util.hpc_access`
+
+`has_hpc_access(username)` says whether a user can log in to the cluster: `True`, `False`, or `None`
+when it couldn't be checked. Answers are cached for 5 minutes; `None` isn't cached.
+
+It searches LDAP over ColdFront's `LDAP_USER_SEARCH_*` connection, with the filter in the Django
+setting `HPC_ACCESS_LDAP_FILTER`: `{username}` marks where the username goes, escaped. A user has
+access if the search finds anything. It searches under `HPC_ACCESS_LDAP_BASE` if that's set, else
+`LDAP_USER_SEARCH_BASE`. Without a filter it returns `None`.
+
+```python
+# Active Directory, nested groups included
+HPC_ACCESS_LDAP_FILTER = (
+    "(&(sAMAccountName={username})(memberOf:1.2.840.113556.1.4.1941:=CN=hpc_users,OU=Groups,DC=example,DC=edu))"
+)
+
+# OpenLDAP, a posixGroup listing usernames
+HPC_ACCESS_LDAP_FILTER = "(&(objectClass=posixGroup)(cn=hpc_users)(memberUid={username}))"
+HPC_ACCESS_LDAP_BASE = "ou=Groups,dc=example,dc=edu"
 ```
 
 ## Tasks that wait: `coldfront_utils.tasks`
