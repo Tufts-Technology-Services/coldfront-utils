@@ -32,6 +32,27 @@ HPC_ACCESS_LDAP_FILTER = "(&(objectClass=posixGroup)(cn=hpc_users)(memberUid={us
 HPC_ACCESS_LDAP_BASE = "ou=Groups,dc=example,dc=edu"
 ```
 
+## Caching a lookup: `coldfront_utils.ttl_cache`
+
+`@ttl_cache(timeout=seconds)` caches a function's results in Django's cache, keyed by the function
+and its arguments, for 5 minutes unless you give another timeout. Passing an argument by position
+or by keyword makes no difference to the key. `None` isn't cached.
+
+When you know a cached result is out of date, because your code has just changed what the function
+reads, the wrapped function has two methods. Both take the same arguments as the function:
+
+- `invalidate(...)` drops the cached result, so the next call fetches it again;
+- `refresh(...)` calls the function, caches what it returns in place of the old result, and
+  returns it.
+
+```python
+@ttl_cache(timeout=60 * 60)
+def volume_listing(volume, client_key): ...
+
+
+volume_listing.refresh("projects", "starfish")  # a scan has just added a directory
+```
+
 ## Tasks that wait: `coldfront_utils.tasks`
 
 `@reschedulable` is for django-q tasks that wait minutes for something outside ColdFront, such as
