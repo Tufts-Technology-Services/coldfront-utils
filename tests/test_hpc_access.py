@@ -4,7 +4,14 @@ import pytest
 from django.core.cache import cache
 from django.test import override_settings
 
-from coldfront_utils.util.hpc_access import has_hpc_access, ldap_connection
+from coldfront.core.test_helpers import factories as f
+
+from coldfront_utils.util.hpc_access import (
+    REQUIRES_HPC_ACCOUNT_ATTRIBUTE_NAME,
+    has_hpc_access,
+    ldap_connection,
+    project_requires_hpc_account,
+)
 
 LDAP_FILTER = "(&(sAMAccountName={username})(memberOf=CN=hpc_users,OU=Groups,DC=example,DC=edu))"
 
@@ -93,3 +100,99 @@ def test_a_failed_connection_cant_check(ldap):
 def test_connection_is_coldfronts_ldap_user_search():
     with mock.patch("coldfront.plugins.ldap_user_search.utils.LDAPUserSearch") as search_class:
         assert ldap_connection() is search_class.return_value.conn
+
+
+def storage_resource(name, requires_hpc_account=None):
+    """A resource, with its requires_hpc_account attribute set to `requires_hpc_account` ("Yes" or "No") if given."""
+    resource = f.ResourceFactory(name=name)
+    if requires_hpc_account is not None:
+        f.ResourceAttributeFactory(
+            resource=resource,
+            resource_attribute_type=f.ResourceAttributeTypeFactory(
+                name=REQUIRES_HPC_ACCOUNT_ATTRIBUTE_NAME, attribute_type__name="Yes/No"
+            ),
+            value=requires_hpc_account,
+        )
+    return resource
+
+
+def allocation_on(project, *resources, status="Active"):
+    allocation = f.AllocationFactory(project=project, status=f.AllocationStatusChoiceFactory(name=status))
+    allocation.resources.set(resources)
+    return allocation
+
+
+@pytest.fixture
+def hpc_storage(db):
+    return storage_resource("Tier 1 HPC", requires_hpc_account="Yes")
+
+
+@pytest.fixture
+def research_project(db):
+    return f.ProjectFactory()
+
+
+def test_project_with_an_active_allocation_on_hpc_storage_requires_an_account(research_project, hpc_storage):
+    allocation_on(research_project, hpc_storage)
+
+    assert project_requires_hpc_account(research_project) is True
+
+
+@pytest.mark.parametrize("status", ["New", "Renewal Requested"])
+def test_an_allocation_on_its_way_to_active_counts(research_project, hpc_storage, status):
+    """Members added while the request waits for approval will need the account once it's approved."""
+    allocation_on(research_project, hpc_storage, status=status)
+
+    assert project_requires_hpc_account(research_project) is True
+
+
+@pytest.mark.parametrize("status", ["Denied", "Expired", "Revoked", "Inactive"])
+def test_an_allocation_that_is_over_doesnt_count(research_project, hpc_storage, status):
+    allocation_on(research_project, hpc_storage, status=status)
+
+    assert project_requires_hpc_account(research_project) is False
+
+
+def test_storage_that_says_no_doesnt_require_an_account(research_project):
+    allocation_on(research_project, storage_resource("Tier 1 RStore", requires_hpc_account="No"))
+
+    assert project_requires_hpc_account(research_project) is False
+
+
+def test_storage_without_the_attribute_doesnt_require_an_account(research_project, hpc_storage):
+    """hpc_storage makes the attribute type exist, so this is a resource that has no value for it."""
+    allocation_on(research_project, storage_resource("Tier 2 Storage"))
+
+    assert project_requires_hpc_account(research_project) is False
+
+
+def test_without_the_attribute_type_nothing_requires_an_account(research_project):
+    allocation_on(research_project, storage_resource("Tier 1 HPC"))
+
+    assert project_requires_hpc_account(research_project) is False
+
+
+def test_project_without_allocations_doesnt_require_an_account(research_project, hpc_storage):
+    assert project_requires_hpc_account(research_project) is False
+
+
+def test_one_hpc_allocation_among_others_is_enough(research_project, hpc_storage):
+    allocation_on(research_project, storage_resource("Tier 1 RStore", requires_hpc_account="No"))
+    allocation_on(research_project, hpc_storage)
+
+    assert project_requires_hpc_account(research_project) is True
+
+
+def test_the_active_allocation_must_be_the_one_on_hpc_storage(research_project, hpc_storage):
+    """An Active allocation elsewhere and an Expired one on HPC storage don't add up to a requirement."""
+    allocation_on(research_project, storage_resource("Tier 1 RStore", requires_hpc_account="No"))
+    allocation_on(research_project, hpc_storage, status="Expired")
+
+    assert project_requires_hpc_account(research_project) is False
+
+
+def test_another_projects_hpc_allocation_doesnt_count(research_project, hpc_storage):
+    allocation_on(f.ProjectFactory(), hpc_storage)
+    allocation_on(research_project, storage_resource("Tier 1 RStore", requires_hpc_account="No"))
+
+    assert project_requires_hpc_account(research_project) is False

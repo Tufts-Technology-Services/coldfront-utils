@@ -32,6 +32,13 @@ HPC_ACCESS_LDAP_FILTER = "(&(objectClass=posixGroup)(cn=hpc_users)(memberUid={us
 HPC_ACCESS_LDAP_BASE = "ou=Groups,dc=example,dc=edu"
 ```
 
+`project_requires_hpc_account(project)` says whether a project's members need an HPC account: whether
+it has an allocation that's Active, New or Renewal Requested on a resource whose `requires_hpc_account`
+resource attribute (a Yes/No type, named by `REQUIRES_HPC_ACCOUNT_ATTRIBUTE_NAME`) is `Yes`. It doesn't
+need the `ad` extra. This library doesn't create the attribute type: the ticketing plugin's migrations
+do, and admins set it to Yes on the resources that need an account. Without the type, or a resource
+set to Yes, it's `False` for every project.
+
 ## Caching a lookup: `coldfront_utils.ttl_cache`
 
 `@ttl_cache(timeout=seconds)` caches a function's results in Django's cache, keyed by the function
