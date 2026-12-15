@@ -11,7 +11,6 @@ from types import SimpleNamespace
 import pytest
 from django.contrib.auth.models import AnonymousUser, User
 from django.test import RequestFactory
-from django_q.signals import pre_enqueue
 from django_q.tasks import async_task
 from simple_history.models import HistoricalRecords
 
@@ -260,19 +259,6 @@ class TestHistoryWhileSignedInAsSomeone:
             project = ProjectFactory()
 
         assert project.history.latest("history_date").history_user == pi
-
-
-@pytest.fixture
-def packages():
-    """The packages of the tasks queued during a test, as the pre_enqueue receivers left them."""
-    seen = []
-
-    def record_package(sender, task, **kwargs):
-        seen.append(dict(task))
-
-    pre_enqueue.connect(record_package, dispatch_uid="test-record-su-package")
-    yield seen
-    pre_enqueue.disconnect(dispatch_uid="test-record-su-package")
 
 
 @pytest.mark.django_db

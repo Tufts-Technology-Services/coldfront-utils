@@ -1,4 +1,5 @@
 import pytest
+from django_q.signals import pre_enqueue
 
 from coldfront.core.test_helpers import factories as f
 
@@ -8,13 +9,18 @@ from coldfront_utils.allocation_request.views import AllocationRequestCreateView
 from .request_section_samples import BillingNoteSection, QuotaSection, billing_notes_saved, managed_project, requestable
 
 
-@pytest.fixture(autouse=True)
-def no_redis(monkeypatch):
-    """No test reaches Redis for task markers: there's none here, and redis-py takes seconds to give up.
+@pytest.fixture
+def packages():
+    """The packages of the tasks queued during a test, as the pre_enqueue receivers left them."""
+    seen = []
 
-    The marker tests give a stand-in of their own, which takes the place of this.
-    """
-    monkeypatch.setattr("coldfront_utils.task_context.markers.broker_connection", lambda: None)
+    def record_package(sender, task, **kwargs):
+        seen.append(dict(task))
+
+    # connected after the app's own receivers, so it sees the package they stamped
+    pre_enqueue.connect(record_package, dispatch_uid="test-record-package")
+    yield seen
+    pre_enqueue.disconnect(dispatch_uid="test-record-package")
 
 
 @pytest.fixture
