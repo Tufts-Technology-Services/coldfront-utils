@@ -15,10 +15,11 @@ from types import SimpleNamespace
 
 from django.contrib.auth import get_user_model
 from django.dispatch import receiver
-from django_q.signals import post_execute_in_worker, pre_enqueue, pre_execute
+from django_q.signals import post_execute, post_execute_in_worker, pre_enqueue, pre_execute
 from simple_history.models import HistoricalRecords
 from simple_history.signals import pre_create_historical_record
 
+from . import markers
 from .context import (
     ACTING_USER_ARGUMENT,
     current_task_id,
@@ -214,3 +215,23 @@ def note_who_is_signed_in_as(sender, instance, history_instance, **kwargs):
         history_instance.history_change_reason = reason
     except Exception:
         logger.exception("Couldn't record who the acting user was signed in as on a history row")
+
+
+# The in-flight markers' receivers come last, so a queued marker has the group and acting user the
+# receivers above stamp on the package, and a running one the user restore_acting_user takes out.
+
+
+@receiver(pre_enqueue, dispatch_uid="coldfront_utils.task_context.mark_task_queued")
+def mark_task_queued(sender, task, **kwargs):
+    markers.mark_queued(task)
+
+
+@receiver(pre_execute, dispatch_uid="coldfront_utils.task_context.mark_task_running")
+def mark_task_running(sender, func, task, **kwargs):
+    markers.mark_running(task)
+
+
+@receiver(post_execute, dispatch_uid="coldfront_utils.task_context.clear_finished_task")
+def clear_finished_task(sender, task, **kwargs):
+    """Sent by the monitor once it has saved the task, timed out or not, so the report never loses it."""
+    markers.clear_marker(task)
