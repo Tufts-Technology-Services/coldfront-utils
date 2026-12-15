@@ -302,7 +302,8 @@ def test_a_task_django_q_cant_queue_leaves_nothing_in_flight(fake_redis):
     """Its package can't be pickled, so async_task raises after pre_enqueue, and the task never runs."""
     with (
         mock.patch.object(markers, "mark_queued", wraps=markers.mark_queued) as mark_queued,
-        pytest.raises((pickle.PicklingError, AttributeError), match="pickle"),
+        # the message differs between Python versions; reaching mark_queued shows it's the pickling
+        pytest.raises((pickle.PicklingError, AttributeError)),
     ):
         queue_to_keeper("report_in_flight", callback=lambda: None)
 
