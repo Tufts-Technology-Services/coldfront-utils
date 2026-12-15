@@ -8,6 +8,15 @@ from coldfront_utils.allocation_request.views import AllocationRequestCreateView
 from .request_section_samples import BillingNoteSection, QuotaSection, billing_notes_saved, managed_project, requestable
 
 
+@pytest.fixture(autouse=True)
+def no_redis(monkeypatch):
+    """No test reaches Redis for task markers: there's none here, and redis-py takes seconds to give up.
+
+    The marker tests give a stand-in of their own, which takes the place of this.
+    """
+    monkeypatch.setattr("coldfront_utils.task_context.markers.broker_connection", lambda: None)
+
+
 @pytest.fixture
 def fresh_registry(monkeypatch):
     """An empty request section registry, so each test registers its own sections."""
