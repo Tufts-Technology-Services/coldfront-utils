@@ -21,10 +21,13 @@ from simple_history.signals import pre_create_historical_record
 
 from .context import (
     ACTING_USER_ARGUMENT,
+    current_task_id,
     get_acting_username,
     get_impersonated_username,
     reset_acting_username,
+    reset_current_task_id,
     set_acting_username,
+    set_current_task_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -40,6 +43,51 @@ _NOTHING = object()
 # sync=True): the inner task's receivers run between the outer task's, and must neither overwrite
 # nor clear the outer task's state. Each entry is removed when its task has run.
 _running_tasks = {}
+
+# The token that puts back the running task's id from before each task ran, by task id. Kept per
+# task for the same reason as _running_tasks.
+_task_id_tokens = {}
+
+
+@receiver(pre_enqueue, dispatch_uid="coldfront_utils.task_context.place_beneath_running_task")
+def place_beneath_running_task(sender, task, **kwargs):
+    """Give a task queued while another runs that task's id as its group, unless it has a group.
+
+    That puts the task beneath the one that queued it on the task report: its parent is the task
+    whose id is its group. Only a task without a group of its own: a group the caller gave, such as a
+    chain's, is never replaced, so django-q's own reading of groups (a Chain's results, count_group)
+    still sees only what was put in them. A cached task is left alone too: django-q keeps a cached
+    task's group as a list in the cache, and its result never reaches the Task table the report reads.
+
+    Sent where the task is queued, perhaps a web request: a failure is logged, and the task is
+    queued without a group.
+    """
+    try:
+        running = current_task_id()
+        if running is not None and not task.get("group") and not task.get("cached"):
+            task["group"] = running
+    except Exception:
+        logger.exception(f"Couldn't place {task.get('name')} beneath the task that queued it")
+
+
+@receiver(pre_execute, dispatch_uid="coldfront_utils.task_context.start_running_task")
+def start_running_task(sender, func, task, **kwargs):
+    """Make the task the running one while it runs, for current_task_id()."""
+    try:
+        _task_id_tokens[task.get("id")] = set_current_task_id(task.get("id"))
+    except Exception:
+        logger.exception(f"Couldn't record {task.get('name')} as the running task")
+
+
+@receiver(post_execute_in_worker, dispatch_uid="coldfront_utils.task_context.stop_running_task")
+def stop_running_task(sender, func, task, **kwargs):
+    """Put back whichever task was running before this one: the outer task, for one run inline."""
+    token = _task_id_tokens.pop(task.get("id"), None)
+    try:
+        if token is not None:
+            reset_current_task_id(token)
+    except Exception:
+        logger.exception(f"Couldn't stop recording {task.get('name')} as the running task")
 
 
 def _given_acting_user(arguments):

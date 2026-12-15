@@ -5,6 +5,7 @@ from contextlib import contextmanager
 
 _acting_username = contextvars.ContextVar("acting_username", default=None)
 _impersonated_username = contextvars.ContextVar("impersonated_username", default=None)
+_current_task_id = contextvars.ContextVar("current_task_id", default=None)
 
 # The keyword that gives the acting user to a task queued where nobody is acting: a scheduled run,
 # or a chain's next link, which the cluster's scheduler and monitor queue. The worker takes it out
@@ -17,6 +18,24 @@ ACTING_USER_ARGUMENT = "_acting_user"
 def get_acting_username() -> str | None:
     """The username of whoever is acting, or None when nobody is: a scheduled run, say."""
     return _acting_username.get()
+
+
+def current_task_id() -> str | None:
+    """The id of the django-q task running now, or None outside a task (a web request, a command).
+
+    A task queued while another runs, with no group of its own, gets this as its group, so the task
+    report can list it beneath the task that queued it.
+    """
+    return _current_task_id.get()
+
+
+def set_current_task_id(task_id: str | None) -> contextvars.Token:
+    """Make `task_id` the running task until the returned token is passed to reset_current_task_id."""
+    return _current_task_id.set(task_id)
+
+
+def reset_current_task_id(token: contextvars.Token) -> None:
+    _current_task_id.reset(token)
 
 
 def get_impersonated_username() -> str | None:

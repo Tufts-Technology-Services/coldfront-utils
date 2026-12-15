@@ -18,6 +18,12 @@ worker takes out of the arguments just before calling the task, so the task func
 it.
 """
 
-from .context import ACTING_USER_ARGUMENT, acting_as, get_acting_username, get_impersonated_username
+from .context import (
+    ACTING_USER_ARGUMENT,
+    acting_as,
+    current_task_id,
+    get_acting_username,
+    get_impersonated_username,
+)
 
-__all__ = ["ACTING_USER_ARGUMENT", "acting_as", "get_acting_username", "get_impersonated_username"]
+__all__ = ["ACTING_USER_ARGUMENT", "acting_as", "current_task_id", "get_acting_username", "get_impersonated_username"]
