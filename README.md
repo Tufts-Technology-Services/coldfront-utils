@@ -186,6 +186,8 @@ tasks nested beneath.
   after the task's timeout (or the cluster's). Cached tasks and tasks run with `sync=True` have
   none, so test suites, which run tasks with `sync=True`, never reach for Redis. With any broker
   but Redis there are no markers. A failure to write or read them is logged, and the task runs.
+  `tasks_in_flight()` reads through a client of its own with a half-second timeout and no retries,
+  so a page that polls it doesn't stall when Redis can't be reached; it lists nothing instead.
 - **Two system checks** warn of settings that break runs up:
   - `coldfront_utils.task_context.W001` warns when django-q's `save_limit` isn't 0. Above 0 (the
     default is 250), django-q deletes the oldest successful tasks one at a time, which can delete a

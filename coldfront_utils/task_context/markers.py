@@ -24,9 +24,12 @@ import logging
 import math
 import pickle
 
+import redis
 from django.utils import timezone
 from django_q.conf import Conf
 from django_q.utils import get_func_repr
+from redis.backoff import NoBackoff
+from redis.retry import Retry
 
 from .broker import broker_is_redis
 
@@ -48,8 +51,13 @@ IN_FLIGHT_KEY = f"{KEY_PREFIX}in_flight"
 # "timeout" out of the package before the task starts, and the running marker's expiry needs it.
 TIMEOUT_PACKAGE_KEY = "task_context_timeout"
 
+# how long reading the markers may wait on Redis, connecting or for an answer, before giving up
+READ_TIMEOUT_SECONDS = 0.5
+
 _NOT_LOOKED_UP = object()
 _connection = _NOT_LOOKED_UP
+# the client in_flight_reader() made for each broker client, by its id
+_readers = {}
 
 
 def marker_key(task_id: str) -> str:
@@ -69,6 +77,31 @@ def broker_connection():
 
         _connection = get_broker().connection if broker_is_redis() else None
     return _connection
+
+
+def in_flight_reader():
+    """A client for reading the markers that gives up at once when Redis can't be reached.
+
+    The task report reads the markers on every poll, and with redis-py's defaults an unreachable
+    Redis stalls each one for seconds: no connect timeout, and retries with backoff. This client
+    shares the broker's settings, in a pool of its own, with READ_TIMEOUT_SECONDS and no retries.
+    The broker's client keeps its own, for the workers writing markers and for queueing tasks. A
+    client without a redis-py pool is used as it is. None when the broker isn't Redis.
+    """
+    connection = broker_connection()
+    pool = getattr(connection, "connection_pool", None)
+    if pool is None:
+        return connection
+    if id(connection) not in _readers:
+        kwargs = {
+            **pool.connection_kwargs,
+            "socket_connect_timeout": READ_TIMEOUT_SECONDS,
+            "socket_timeout": READ_TIMEOUT_SECONDS,
+        }
+        reader = redis.Redis(connection_pool=type(pool)(connection_class=pool.connection_class, **kwargs))
+        reader.set_retry(Retry(NoBackoff(), 0))
+        _readers[id(connection)] = reader
+    return _readers[id(connection)]
 
 
 def _has_no_marker(task: dict) -> bool:
@@ -157,7 +190,7 @@ def tasks_in_flight() -> list[dict]:
     An id whose marker has expired (its worker was killed, say) is dropped from the set here.
     """
     try:
-        connection = broker_connection()
+        connection = in_flight_reader()
         if connection is None:
             return []
         # bytes, unless the connection was made with decode_responses

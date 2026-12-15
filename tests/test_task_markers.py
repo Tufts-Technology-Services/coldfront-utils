@@ -12,10 +12,12 @@ django-q's own worker and monitor, as the cluster would.
 
 import json
 import pickle
+import time
 from multiprocessing import Queue, Value
 from unittest import mock
 
 import pytest
+import redis
 from django_q.models import Task
 from django_q.monitor import monitor
 from django_q.signals import pre_enqueue
@@ -403,3 +405,49 @@ def test_marker_keys_cant_collide_with_django_qs_own():
     so even a cluster named task_context can't clash."""
     assert markers.IN_FLIGHT_KEY == "django_q:task_context:in_flight"
     assert markers.marker_key("0f3a9c") == "django_q:task_context:marker:0f3a9c"
+
+
+# --- an unreachable Redis ----------------------------------------------------------------------------
+
+
+@pytest.fixture
+def unreachable_broker():
+    """A real redis-py client for a port nothing listens on, with redis-py's default retries."""
+    client = redis.Redis(host="127.0.0.1", port=1)
+    markers._readers.clear()
+    with mock.patch("coldfront_utils.task_context.markers.broker_connection", return_value=client):
+        yield client
+    markers._readers.clear()
+
+
+def test_an_unreachable_redis_gives_nothing_in_flight_at_once(unreachable_broker):
+    """The task report polls every few seconds: redis-py's retries would stall each poll for seconds."""
+    start = time.monotonic()
+
+    assert tasks_in_flight() == []
+    assert time.monotonic() - start < 0.5
+
+
+def test_the_read_gives_up_quickly_on_a_host_that_doesnt_answer(unreachable_broker):
+    """A host that drops packets, rather than refusing, would otherwise block until the OS gives up."""
+    reader = markers.in_flight_reader()
+
+    kwargs = reader.connection_pool.connection_kwargs
+    assert kwargs["socket_connect_timeout"] == markers.READ_TIMEOUT_SECONDS
+    assert kwargs["socket_timeout"] == markers.READ_TIMEOUT_SECONDS
+    assert reader.get_retry()._retries == 0
+
+
+def test_the_brokers_own_client_keeps_its_retries(unreachable_broker):
+    """Writing markers and queueing tasks go through it, and should ride out a blip as before."""
+    retries = unreachable_broker.get_retry()._retries
+    kwargs = dict(unreachable_broker.connection_pool.connection_kwargs)
+
+    markers.in_flight_reader()
+
+    assert unreachable_broker.get_retry()._retries == retries > 0
+    assert unreachable_broker.connection_pool.connection_kwargs == kwargs
+
+
+def test_the_reader_is_made_once(unreachable_broker):
+    assert markers.in_flight_reader() is markers.in_flight_reader()
