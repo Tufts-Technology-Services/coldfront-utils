@@ -17,8 +17,7 @@ from django_q.tasks import async_task
 
 from coldfront_utils.tasks import SCHEDULED, Rescheduled, RetryLater, build_task_result, reschedulable
 from coldfront_utils.tasks.reschedulable import FIRST_ATTEMPT_ARGUMENT
-
-from .task_helpers import run_due_schedules
+from coldfront_utils.testing.tasks import run_due_schedules
 
 body = mock.Mock()
 

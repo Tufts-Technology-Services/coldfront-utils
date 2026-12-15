@@ -430,6 +430,48 @@ every start, and passes `databases`. Without `databases` it queries nothing, and
 can't be read yet it reports nothing, so it can't stop the `migrate` that creates the types. Report
 warnings, not errors, for the same reason: `migrate` runs the checks before it migrates.
 
+## Testing a plugin: `coldfront_utils.testing`
+
+Helpers for a plugin's test suite, so each plugin doesn't keep its own copy. They need pytest and
+pytest-django, which a plugin's dev group has; nothing outside a test run imports them.
+
+**Settings.** `coldfront_utils.testing.settings` is ColdFront's settings with an in-memory SQLite
+database (whatever `DB_URL` says), the MD5 password hasher, mail and the cache kept in process, and
+`DEBUG` off. A plugin's `tests/settings.py` builds on it:
+
+```python
+from coldfront_utils.testing.settings import *  # noqa: F403
+
+INSTALLED_APPS = [*INSTALLED_APPS, "my_plugin"]  # noqa: F405
+ROOT_URLCONF = "my_plugin.tests.urls"
+```
+
+**Fixtures.** Load them in the plugin's `conftest.py`:
+
+```python
+pytest_plugins = ["coldfront_utils.testing.fixtures"]
+```
+
+Each `make_*` fixture hands back a function. Statuses, roles and types are named, and fetched or
+created as needed.
+
+| Fixture | Makes |
+|---|---|
+| `make_user(username, *, staff=False, superuser=False, perms=())` | a user at `<username>@example.edu`, with any `"app_label.codename"` permissions |
+| `make_project(pi=None, title="Ocean Modelling", status="Active", *, pi_as_manager=True)` | a project, with a new PI (`pi01`, `pi02`, ...) if none is given, who is also a Manager member as ColdFront's project form makes them |
+| `make_member(project, user_or_username, role="User", status="Active")` | a `ProjectUser` |
+| `make_project_attribute(project, name, value, is_private=False)` | a Text project attribute |
+| `make_resource(name, resource_type="Storage")` | a resource |
+| `make_allocation_attribute_type(name, attribute_type="Text", is_private=False)` | an allocation attribute type |
+| `make_allocation(project, *resources, status="Active", attributes=None)` | an allocation, with any `{name: value}` attributes |
+| `queued_packages` | a list of the task packages queued during the test, as the `pre_enqueue` receivers left them |
+
+A plugin keeps its own `project` or `pi` fixture, built on these, where its tests want particular
+values.
+
+**Tasks.** `coldfront_utils.testing.tasks.run_due_schedules()` runs every django-q schedule now, in
+the test's process, as a cluster's scheduler would.
+
 ## Development
 
 ```
@@ -439,6 +481,6 @@ uv run ruff check .
 uv run ruff format .
 ```
 
-The tests run against coldfront's own settings (`tests/settings.py`) with an in-memory SQLite
+The tests run against `coldfront_utils.testing.settings` (see `tests/settings.py`), with an in-memory SQLite
 database. They live in `tests/` rather than inside the package because several of the helpers
 import coldfront's models, which can't happen before Django's settings load.
