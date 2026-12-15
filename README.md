@@ -86,6 +86,11 @@ def create_lab_share(native_path, owner, group, allocation_pk, share_provisioned
   the call's arguments by keyword. A `RetryLater` can change some of those arguments, to carry
   progress into the next run. Pass `q_options` (a dict, or a function of the task's arguments) to
   give the retry a task name or group.
+- **Where the retries go:** beneath the first attempt. Unless `q_options` gives a group, each
+  retry's group is the first attempt's task id, so the task report lists every retry under it. The
+  id travels from run to run in the hidden keyword `_first_attempt`, which the function never sees.
+  Before rolling back to an older coldfront-utils, let queued retries finish: an older decorator
+  would pass the keyword to the function.
 - **What the run returns:** a `Rescheduled` result, so django-q records the run as successful. It's
   a dict whose `"message"` is `"scheduled:<reason> (runs again in 5 minutes, 4 retries left)"`. A
   decorator around the task can check `isinstance(result, Rescheduled)`.
@@ -99,8 +104,8 @@ module loads:
 
 - it's defined at module level, so the retry can import it by path;
 - it takes every argument by keyword: no positional-only parameters or `*args`;
-- no parameter uses a name the retry needs (`retries`, `wait`, `_acting_user`) or that django-q
-  takes for itself (`name`, `timeout`, `task_name` and others; see `DJANGO_Q_ARGUMENTS`).
+- no parameter uses a name the retry needs (`retries`, `wait`, `_first_attempt`, `_acting_user`) or that
+  django-q takes for itself (`name`, `timeout`, `task_name` and others; see `DJANGO_Q_ARGUMENTS`).
 
 Every argument also has to be a literal: a string, number, boolean, `None`, or a list, tuple, set
 or dict of those. django-q stores a schedule's arguments as text and reads them back with
@@ -162,6 +167,30 @@ MIDDLEWARE += ["coldfront_utils.task_context.middleware.ActingUserMiddleware"]
   cluster no later than to the web app. Before removing it from `INSTALLED_APPS`, let queued
   retries and chains finish: an older worker would pass the keyword to the function, which fails
   with an unexpected keyword argument.
+
+### Runs: the tasks a task sets off
+
+The same app groups tasks into runs, for a task report that shows each run as one row with its
+tasks nested beneath.
+
+- **A task queued while another runs** gets the running task's id as its django-q `group`, unless
+  it has a group of its own (a chain's, say, which is kept) or is cached. A task's parent is the
+  task whose id is its group; a task whose group isn't a task id starts a run. `current_task_id()`
+  gives the running task's id, `None` outside a task.
+- **Queued and running tasks** are shown from short-lived markers, since django-q saves a `Task`
+  row only once a task has finished. Each task has one in django-q's broker Redis, beneath the
+  queue's key: written when it's queued, rewritten when it starts, removed once the monitor has
+  saved it. `markers.tasks_in_flight()` lists them, oldest first. A marker expires on its own, so a
+  killed worker's task doesn't stay in flight: a queued one after a day, a running one 60 seconds
+  after the task's timeout (or the cluster's). Cached tasks and tasks run with `sync=True` have
+  none, so test suites, which run tasks with `sync=True`, never reach for Redis. With any broker
+  but Redis there are no markers. A failure to write or read them is logged, and the task runs.
+- **Two system checks** warn of settings that break runs up:
+  - `coldfront_utils.task_context.W001` warns when django-q's `save_limit` is above 0, its default
+    being 250. django-q then deletes the oldest successful tasks one at a time, which can delete a
+    run's first task and keep the tasks it queued. Set `save_limit` to 0 and prune whole runs by
+    age instead. `save_limit_warning()` gives the same words, for a page to show.
+  - `coldfront_utils.task_context.W002` warns when the broker isn't Redis, so there are no markers.
 
 The helpers `from coldfront_utils import ...` gives are imported on first use, not when the package
 is, so that this app can be installed: Django imports it while it's loading apps, before ColdFront's
