@@ -15,8 +15,10 @@ from django.utils.module_loading import import_string
 from django_q.conf import Conf
 from django_q.models import Schedule, Task
 from django_q.scheduler import scheduler
+from django_q.tasks import async_task
 
 from coldfront_utils.tasks import SCHEDULED, Rescheduled, RetryLater, build_task_result, reschedulable
+from coldfront_utils.tasks.reschedulable import FIRST_ATTEMPT_ARGUMENT
 
 body = mock.Mock()
 
@@ -37,6 +39,11 @@ def index_lab_volume(allocation_id, scan_id=None):
 
 @reschedulable(q_options=lambda allocation_id, **_: {"task_name": f"index_allocation_{allocation_id}"})
 def index_named_volume(allocation_id, scan_id=None):
+    return body(allocation_id=allocation_id, scan_id=scan_id)
+
+
+@reschedulable(q_options=lambda allocation_id, **_: {"group": f"starfish_{allocation_id}"})
+def index_grouped_volume(allocation_id, scan_id=None):
     return body(allocation_id=allocation_id, scan_id=scan_id)
 
 
@@ -296,6 +303,10 @@ def acting_user_task(allocation_id, _acting_user=None):
     pass
 
 
+def first_attempt_task(allocation_id, _first_attempt=None):
+    pass
+
+
 @pytest.mark.parametrize(
     "task, problem",
     [
@@ -305,6 +316,7 @@ def acting_user_task(allocation_id, _acting_user=None):
         pytest.param(timeout_task, "timeout", id="async-task-option"),
         pytest.param(named_task, "name", id="schedule-option"),
         pytest.param(acting_user_task, "_acting_user", id="acting-user"),
+        pytest.param(first_attempt_task, "_first_attempt", id="first-attempt"),
     ],
 )
 def test_a_task_its_retry_couldnt_call_the_same_way_is_refused(task, problem):
@@ -359,6 +371,87 @@ def test_a_group_argument_reaches_the_retry_through_django_qs_own_scheduler():
     assert body.call_count == 2
     assert body.call_args.kwargs == {"path": "/projects/lab", "group": "lab01"}
     assert Task.objects.get().result == "done"
+
+
+# --- retries go beneath the first attempt -------------------------------------------------------
+
+
+def latest_retry():
+    """The keyword arguments of the retry scheduled last, as django-q's scheduler reads them back."""
+    return ast.literal_eval(Schedule.objects.order_by("-id").first().kwargs)
+
+
+def run_due_retries():
+    """Run the scheduled retries now, the way a cluster's scheduler would, in this process."""
+    Schedule.objects.update(next_run=timezone.now() - timedelta(minutes=1))
+    with mock.patch.object(Conf, "SYNC", True):
+        scheduler()
+
+
+@pytest.mark.django_db
+def test_a_retry_goes_beneath_the_first_attempt():
+    body.side_effect = GroupNotInADYet("group lab not in AD yet")
+
+    first_id = async_task("tests.test_reschedulable.provision_lab_share", "/projects/lab", 10, sync=True)
+
+    retry = latest_retry()
+    assert retry["q_options"] == {"group": first_id}
+    assert retry[FIRST_ATTEMPT_ARGUMENT] == first_id
+
+
+@pytest.mark.django_db
+def test_every_later_retry_goes_beneath_the_first_attempt_too():
+    body.side_effect = [GroupNotInADYet("not yet"), GroupNotInADYet("still not"), "done"]
+    first_id = async_task("tests.test_reschedulable.provision_lab_share", "/projects/lab", 10, sync=True)
+
+    run_due_retries()
+
+    second = Task.objects.exclude(id=first_id).get()
+    assert second.group == first_id
+    retry = latest_retry()
+    assert retry["q_options"] == {"group": first_id}
+    assert retry[FIRST_ATTEMPT_ARGUMENT] == first_id
+    assert retry["retries"] == 1
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "task, group",
+    [
+        pytest.param("index_lab_volume", "starfish", id="dict"),
+        pytest.param("index_grouped_volume", "starfish_2326", id="callable"),
+    ],
+)
+def test_a_group_the_caller_gives_in_q_options_wins(task, group):
+    body.side_effect = RetryLater("not indexed yet")
+
+    first_id = async_task(f"tests.test_reschedulable.{task}", 2326, sync=True)
+
+    retry = latest_retry()
+    assert retry["q_options"]["group"] == group
+    assert retry[FIRST_ATTEMPT_ARGUMENT] == first_id
+
+
+@pytest.mark.django_db
+def test_the_task_never_receives_the_first_attempt():
+    """tag_lab_volume collects any keyword, so it would get one that wasn't taken out."""
+    body.side_effect = [RetryLater("volume busy"), "done"]
+    async_task("tests.test_reschedulable.tag_lab_volume", "vol1", owner="jdoe01", sync=True)
+
+    run_due_retries()
+
+    assert body.call_count == 2
+    assert body.call_args.kwargs == {"volume": "vol1", "owner": "jdoe01"}
+
+
+def test_called_outside_a_task_a_retry_is_given_no_group(scheduled):
+    body.side_effect = GroupNotInADYet("not yet")
+
+    provision_lab_share("/projects/lab", 10)
+
+    _, arguments = retry_arguments(scheduled)
+    assert arguments["q_options"] == {}
+    assert FIRST_ATTEMPT_ARGUMENT not in arguments
 
 
 # --- the result format ---------------------------------------------------------------------------
