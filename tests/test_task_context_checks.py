@@ -46,12 +46,24 @@ def set_save_limit(monkeypatch, limit, per=None):
 # save_limit
 
 
-@pytest.mark.parametrize("limit", [0, -1])
-def test_no_pruning_means_no_warning(monkeypatch, limit):
-    set_save_limit(monkeypatch, limit)
+def test_no_pruning_means_no_warning(monkeypatch):
+    set_save_limit(monkeypatch, 0)
 
     assert checks.save_limit_warning() is None
     assert checks.check_save_limit(None) == []
+
+
+def test_a_negative_save_limit_warns_that_successes_arent_saved(monkeypatch):
+    """django-q saves no successful task at all then, so a run shows only its failures."""
+    set_save_limit(monkeypatch, -1)
+
+    text = checks.save_limit_warning()
+
+    assert "-1" in text
+    assert "successful tasks aren't saved" in text
+    assert "Set save_limit to 0" in text
+    [warning] = checks.check_save_limit(None)
+    assert warning.msg == text
 
 
 def test_a_positive_save_limit_warns_of_orphaned_children_and_says_what_to_do(monkeypatch):

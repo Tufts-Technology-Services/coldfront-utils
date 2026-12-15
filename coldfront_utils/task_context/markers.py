@@ -6,7 +6,8 @@ django-q's broker Redis while it's in flight, and a set holds the ids in flight.
 
 A marker is written when the task is queued, rewritten when it starts, and removed when it has
 finished. Each expires on its own, so a task whose worker was killed doesn't stay in flight for
-ever: a queued marker after a day, a running one when the task's timeout is past.
+ever: a queued marker after a day, a running one when the task's timeout is past. A task with no
+timeout at all drops out of the list after a day of running.
 
 Two kinds of task have no marker. A cached task's result never reaches the Task table, so the
 report can't follow it there. A task run with sync=True never waits in the broker: it runs inline
@@ -20,10 +21,14 @@ where an exception would stop it.
 
 import json
 import logging
+import math
+import pickle
 
 from django.utils import timezone
 from django_q.conf import Conf
 from django_q.utils import get_func_repr
+
+from .broker import broker_is_redis
 
 logger = logging.getLogger(__name__)
 
@@ -32,54 +37,48 @@ QUEUED_MARKER_SECONDS = 24 * 60 * 60
 # how long a running marker outlives the task's timeout, for the monitor to save the task and clear it
 RUNNING_MARKER_MARGIN_SECONDS = 60
 
-MARKER_KEY_SUFFIX = "task_context:marker"
-IN_FLIGHT_KEY_SUFFIX = "task_context:in_flight"
+# One set of markers per Redis database, shared by every cluster that uses it: whichever process
+# queues a task, and whichever cluster runs it (q_options "cluster", or an explicit broker), they
+# agree on its marker, and the report sees every cluster's tasks. django-q's own keys can't clash:
+# its queues are django_q:<cluster>:q, its cluster stats django_q:<prefix>:cluster:<id>.
+KEY_PREFIX = "django_q:task_context:"
+IN_FLIGHT_KEY = f"{KEY_PREFIX}in_flight"
 
 # The package key the task's timeout is kept under from when it's queued. The worker takes
 # "timeout" out of the package before the task starts, and the running marker's expiry needs it.
 TIMEOUT_PACKAGE_KEY = "task_context_timeout"
 
-_connection = None
+_NOT_LOOKED_UP = object()
+_connection = _NOT_LOOKED_UP
+
+
+def marker_key(task_id: str) -> str:
+    return f"{KEY_PREFIX}marker:{task_id}"
+
+
+def broker_connection():
+    """The broker's Redis client, or None when django-q's broker isn't Redis.
+
+    Looked up once per process: django-q's get_broker() opens a new connection each time it's
+    called, and the broker can't change while the process runs. redis-py's connection pool starts
+    afresh in a process forked from this one.
+    """
+    global _connection
+    if _connection is _NOT_LOOKED_UP:
+        from django_q.brokers import get_broker
+
+        _connection = get_broker().connection if broker_is_redis() else None
+    return _connection
 
 
 def _has_no_marker(task: dict) -> bool:
     return bool(task.get("cached") or task.get("sync"))
 
 
-def broker_connection():
-    """The broker's Redis client, or None when django-q's broker isn't Redis.
-
-    Made once per process: django-q's get_broker() opens a new connection each time it's called.
-    redis-py's connection pool starts afresh in a process forked from this one.
-    """
-    global _connection
-    from .broker import broker_is_redis
-
-    if not broker_is_redis():
-        return None
-    if _connection is None:
-        from django_q.brokers import get_broker
-
-        _connection = get_broker().connection
-    return _connection
-
-
-def _key_prefix() -> str:
-    # beneath the Redis broker's queue, the list it names django_q:<cluster name>:q
-    return f"django_q:{Conf.CLUSTER_NAME}:q:"
-
-
-def marker_key(task_id: str) -> str:
-    return f"{_key_prefix()}{MARKER_KEY_SUFFIX}:{task_id}"
-
-
-def in_flight_key() -> str:
-    return f"{_key_prefix()}{IN_FLIGHT_KEY_SUFFIX}"
-
-
-def _marker_for(task: dict, state: str) -> dict:
+def _write_marker(task: dict, state: str, expiry: int, started: str | None = None) -> None:
+    """Write the task's marker and add it to the set in flight, both or neither."""
     queued = task.get("started")
-    return {
+    marker = {
         "id": task.get("id"),
         "name": task.get("name"),
         "func": get_func_repr(task.get("func")),
@@ -87,22 +86,34 @@ def _marker_for(task: dict, state: str) -> dict:
         "acting_user": task.get("acting_user"),
         "state": state,
         "queued": queued.isoformat() if hasattr(queued, "isoformat") else queued,
-        "started": None,
+        "started": started,
     }
+    pipe = broker_connection().pipeline()
+    pipe.set(marker_key(marker["id"]), json.dumps(marker), ex=expiry)
+    pipe.sadd(IN_FLIGHT_KEY, marker["id"])
+    pipe.execute()
 
 
 def mark_queued(task: dict) -> None:
-    """Write a queued marker for the task django-q is about to queue, and remember its timeout."""
+    """Write a queued marker for the task django-q is about to queue, and remember its timeout.
+
+    Not for a task django-q will fail to sign, as it does when an argument can't be pickled: it
+    raises to the caller and never queues the task, which would otherwise show as queued for a day.
+    Finding out costs pickling the package twice; django-q's signing, the HMAC and compression, isn't
+    repeated. A broker that fails to take the package leaves such a marker, but that's Redis failing,
+    and the marker was written to the same Redis just before.
+    """
     if _has_no_marker(task):
         return
     try:
         task[TIMEOUT_PACKAGE_KEY] = task.get("timeout")
-        connection = broker_connection()
-        if connection is None:
+        if broker_connection() is None:
             return
-        marker = _marker_for(task, "queued")
-        connection.set(marker_key(marker["id"]), json.dumps(marker), ex=QUEUED_MARKER_SECONDS)
-        connection.sadd(in_flight_key(), marker["id"])
+        try:
+            pickle.dumps(task)
+        except Exception:
+            return
+        _write_marker(task, "queued", QUEUED_MARKER_SECONDS)
     except Exception:
         logger.exception(f"Couldn't mark {task.get('name')} as queued")
 
@@ -112,15 +123,14 @@ def mark_running(task: dict) -> None:
     if _has_no_marker(task):
         return
     try:
-        connection = broker_connection()
-        if connection is None:
+        if broker_connection() is None:
             return
-        marker = _marker_for(task, "running")
-        marker["started"] = timezone.now().isoformat()
         timeout = task.get(TIMEOUT_PACKAGE_KEY) or Conf.TIMEOUT
-        expiry = timeout + RUNNING_MARKER_MARGIN_SECONDS if timeout and timeout > 0 else QUEUED_MARKER_SECONDS
-        connection.set(marker_key(marker["id"]), json.dumps(marker), ex=expiry)
-        connection.sadd(in_flight_key(), marker["id"])
+        # Redis takes whole seconds only
+        expiry = (
+            math.ceil(timeout) + RUNNING_MARKER_MARGIN_SECONDS if timeout and timeout > 0 else QUEUED_MARKER_SECONDS
+        )
+        _write_marker(task, "running", expiry, started=timezone.now().isoformat())
     except Exception:
         logger.exception(f"Couldn't mark {task.get('name')} as running")
 
@@ -133,14 +143,16 @@ def clear_marker(task: dict) -> None:
         connection = broker_connection()
         if connection is None:
             return
-        connection.srem(in_flight_key(), task.get("id"))
-        connection.delete(marker_key(task.get("id")))
+        pipe = connection.pipeline()
+        pipe.srem(IN_FLIGHT_KEY, task.get("id"))
+        pipe.delete(marker_key(task.get("id")))
+        pipe.execute()
     except Exception:
         logger.exception(f"Couldn't clear {task.get('name')}'s in-flight marker")
 
 
 def tasks_in_flight() -> list[dict]:
-    """The markers of every task queued or running now, oldest queued first.
+    """The markers of every task queued or running now, in any cluster, oldest queued first.
 
     An id whose marker has expired (its worker was killed, say) is dropped from the set here.
     """
@@ -148,19 +160,25 @@ def tasks_in_flight() -> list[dict]:
         connection = broker_connection()
         if connection is None:
             return []
-        task_ids = [member.decode() for member in connection.smembers(in_flight_key())]
+        # bytes, unless the connection was made with decode_responses
+        task_ids = [
+            member.decode() if isinstance(member, bytes) else member for member in connection.smembers(IN_FLIGHT_KEY)
+        ]
         if not task_ids:
             return []
-        values = connection.mget([marker_key(task_id) for task_id in task_ids])
         found = []
         expired = []
-        for task_id, value in zip(task_ids, values):
+        for task_id, value in zip(task_ids, connection.mget([marker_key(task_id) for task_id in task_ids])):
             if value is None:
                 expired.append(task_id)
-            else:
+                continue
+            try:
                 found.append(json.loads(value))
+            except ValueError:
+                # one bad marker mustn't hide the rest
+                logger.warning(f"Skipped the unreadable in-flight marker of task {task_id}")
         if expired:
-            connection.srem(in_flight_key(), *expired)
+            connection.srem(IN_FLIGHT_KEY, *expired)
         return sorted(found, key=lambda marker: marker.get("queued") or "")
     except Exception:
         logger.exception("Couldn't read the markers of the tasks in flight")

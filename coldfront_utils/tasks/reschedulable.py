@@ -6,9 +6,8 @@ on brokers that track acknowledgement only (not Redis), after one cluster-wide d
 arguments, whatever the failure was. Retrying inside the run would hold a worker past the task
 timeout.
 
-A retry is listed in the task report beneath the first attempt: its django-q group is the first
-attempt's task id. The scheduler queues each retry outside any task, so nothing else would place
-it, and it would be grouped under its schedule instead.
+A retry is listed in the task report beneath the first attempt (see FIRST_ATTEMPT_ARGUMENT). The
+scheduler queues each retry outside any task, so nothing else would place it.
 """
 
 import ast
@@ -113,20 +112,18 @@ def reschedulable(*, retry_on: tuple = (), retries: int = 5, wait: int = 5, q_op
     breaking the retry when it runs.
 
     Each call takes two more keyword arguments, `retries` and `wait`, which default to the
-    decorator's and are passed on to the next run with one retry fewer. So the task can't have
-    parameters of those names, or of the names django-q2 takes for itself (DJANGO_Q_ARGUMENTS).
-    Every parameter has to be one a keyword can fill: no positional-only parameters or *args.
+    decorator's and are passed on to the next run with one retry fewer, and a hidden third,
+    `_first_attempt` (see below). So the task can't have parameters of those names, or of the names
+    django-q2 takes for itself (DJANGO_Q_ARGUMENTS). Every parameter has to be one a keyword can
+    fill: no positional-only parameters or *args.
 
     `q_options` are passed to django-q for the retry, such as a "task_name" or "group". Give a dict,
     or a function that takes the task's arguments as keywords and returns one.
 
     Every retry goes beneath the first attempt: unless `q_options` give a group, a retry's group is
-    the first attempt's task id, so the task report lists all the retries under it. The first
-    attempt's id is passed from run to run in a hidden keyword, `_first_attempt`, which the task
-    function never sees, so it can't have a parameter of that name either. A run can't work it out
-    for itself, as it can't reliably tell it's a retry: a caller may give `retries` on a first call,
-    and a first attempt's group may be the id of the task that queued it. Called outside a task, as a
-    plain function, there's no first attempt to go beneath, and the retry is grouped as before.
+    the first attempt's task id, passed from run to run in `_first_attempt`, which the task function
+    never sees. Called as a plain function inside another task, the retries go beneath that task,
+    which set them off. Called outside any task, the retry is grouped as before.
 
     A run that schedules a retry returns a Rescheduled result instead of raising, so django-q
     records it as a successful run. The task has to be importable by its dotted path, because that
@@ -165,7 +162,7 @@ def reschedulable(*, retry_on: tuple = (), retries: int = 5, wait: int = 5, q_op
                 unknown = sorted(set(changes) - set(signature.parameters))
                 if unknown:
                     raise TypeError(f"RetryLater changes arguments {task_path} doesn't take: {', '.join(unknown)}")
-            options = dict(q_options(**next_arguments) if callable(q_options) else q_options or {})
+            options = dict((q_options(**next_arguments) if callable(q_options) else q_options) or {})
             # Without one, this is the first attempt. None means it isn't running as a task at all.
             first_attempt = _first_attempt if _first_attempt is not None else current_task_id()
             beneath_first = {}

@@ -12,13 +12,13 @@ from unittest import mock
 import pytest
 from django.utils import timezone
 from django.utils.module_loading import import_string
-from django_q.conf import Conf
 from django_q.models import Schedule, Task
-from django_q.scheduler import scheduler
 from django_q.tasks import async_task
 
 from coldfront_utils.tasks import SCHEDULED, Rescheduled, RetryLater, build_task_result, reschedulable
 from coldfront_utils.tasks.reschedulable import FIRST_ATTEMPT_ARGUMENT
+
+from .task_helpers import run_due_schedules
 
 body = mock.Mock()
 
@@ -44,6 +44,11 @@ def index_named_volume(allocation_id, scan_id=None):
 
 @reschedulable(q_options=lambda allocation_id, **_: {"group": f"starfish_{allocation_id}"})
 def index_grouped_volume(allocation_id, scan_id=None):
+    return body(allocation_id=allocation_id, scan_id=scan_id)
+
+
+@reschedulable(q_options=lambda allocation_id, **_: None)
+def index_plain_volume(allocation_id, scan_id=None):
     return body(allocation_id=allocation_id, scan_id=scan_id)
 
 
@@ -163,6 +168,14 @@ def test_retry_later_works_without_retry_on(scheduled):
         "wait": 5,
         "q_options": {"group": "starfish"},
     }
+
+
+def test_q_options_built_as_none_mean_no_options(scheduled):
+    body.side_effect = RetryLater("not indexed yet")
+
+    index_plain_volume(2326)
+
+    assert scheduled.call_args.kwargs["q_options"] == {}
 
 
 def test_q_options_can_be_built_from_the_arguments(scheduled):
@@ -363,10 +376,8 @@ def test_a_group_argument_reaches_the_retry_through_django_qs_own_scheduler():
     """
     body.side_effect = [GroupNotInADYet("group lab01 not in AD yet"), "done"]
     provision_group_share("/projects/lab", "lab01")
-    Schedule.objects.update(next_run=timezone.now() - timedelta(minutes=1))
 
-    with mock.patch.object(Conf, "SYNC", True):
-        scheduler()
+    run_due_schedules()
 
     assert body.call_count == 2
     assert body.call_args.kwargs == {"path": "/projects/lab", "group": "lab01"}
@@ -379,13 +390,6 @@ def test_a_group_argument_reaches_the_retry_through_django_qs_own_scheduler():
 def latest_retry():
     """The keyword arguments of the retry scheduled last, as django-q's scheduler reads them back."""
     return ast.literal_eval(Schedule.objects.order_by("-id").first().kwargs)
-
-
-def run_due_retries():
-    """Run the scheduled retries now, the way a cluster's scheduler would, in this process."""
-    Schedule.objects.update(next_run=timezone.now() - timedelta(minutes=1))
-    with mock.patch.object(Conf, "SYNC", True):
-        scheduler()
 
 
 @pytest.mark.django_db
@@ -404,7 +408,7 @@ def test_every_later_retry_goes_beneath_the_first_attempt_too():
     body.side_effect = [GroupNotInADYet("not yet"), GroupNotInADYet("still not"), "done"]
     first_id = async_task("tests.test_reschedulable.provision_lab_share", "/projects/lab", 10, sync=True)
 
-    run_due_retries()
+    run_due_schedules()
 
     second = Task.objects.exclude(id=first_id).get()
     assert second.group == first_id
@@ -438,7 +442,7 @@ def test_the_task_never_receives_the_first_attempt():
     body.side_effect = [RetryLater("volume busy"), "done"]
     async_task("tests.test_reschedulable.tag_lab_volume", "vol1", owner="jdoe01", sync=True)
 
-    run_due_retries()
+    run_due_schedules()
 
     assert body.call_count == 2
     assert body.call_args.kwargs == {"volume": "vol1", "owner": "jdoe01"}

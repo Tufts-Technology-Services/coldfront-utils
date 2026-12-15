@@ -11,6 +11,7 @@ django-q's own worker and monitor, as the cluster would.
 """
 
 import json
+import pickle
 from multiprocessing import Queue, Value
 from unittest import mock
 
@@ -20,6 +21,7 @@ from django_q.monitor import monitor
 from django_q.signals import pre_enqueue
 from django_q.signing import SignedPackage
 from django_q.tasks import async_task
+from django_q.tasks import result as task_result
 from django_q.worker import worker
 
 from coldfront_utils.task_context import acting_as, markers
@@ -31,17 +33,19 @@ HERE = "tests.test_task_markers"
 class FakeRedis:
     """The Redis commands the markers use, in memory. Values and set members come back as bytes."""
 
-    def __init__(self):
+    def __init__(self, decode_responses=False):
+        self.decode_responses = decode_responses
         self.values = {}
-        self.expiries = {}
         self.sets = {}
 
-    def set(self, key, value, ex=None):
-        self.values[key] = value.encode() if isinstance(value, str) else value
-        self.expiries[key] = ex
+    def pipeline(self):
+        return FakePipeline(self)
 
-    def get(self, key):
-        return self.values.get(key)
+    def set(self, key, value, ex=None):
+        if ex is not None and type(ex) is not int:
+            # as redis-py does
+            raise TypeError("ex must be datetime.timedelta or int")
+        self.values[key] = value.encode() if isinstance(value, str) else value
 
     def mget(self, keys):
         return [self.values.get(key) for key in keys]
@@ -49,7 +53,6 @@ class FakeRedis:
     def delete(self, *keys):
         for key in keys:
             self.values.pop(key, None)
-            self.expiries.pop(key, None)
 
     def sadd(self, key, *members):
         self.sets.setdefault(key, set()).update(member.encode() for member in members)
@@ -58,7 +61,22 @@ class FakeRedis:
         self.sets.setdefault(key, set()).difference_update(member.encode() for member in members)
 
     def smembers(self, key):
-        return set(self.sets.get(key, set()))
+        members = set(self.sets.get(key, set()))
+        return {member.decode() for member in members} if self.decode_responses else members
+
+
+class FakePipeline:
+    """Queues commands and runs them on the FakeRedis at execute(), as redis-py's pipeline does."""
+
+    def __init__(self, redis):
+        self.redis = redis
+        self.commands = []
+
+    def __getattr__(self, command):
+        return lambda *args, **kwargs: self.commands.append((command, args, kwargs))
+
+    def execute(self):
+        return [getattr(self.redis, command)(*args, **kwargs) for command, args, kwargs in self.commands]
 
 
 class BrokenRedis(FakeRedis):
@@ -86,7 +104,7 @@ class QueueKeeper:
 keeper = None
 
 
-def queue(func, **options):
+def queue_to_keeper(func, **options):
     return async_task(f"{HERE}.{func}", broker=keeper, **options)
 
 
@@ -112,23 +130,23 @@ def queue_keeper():
 
 
 @pytest.fixture
-def redis():
+def fake_redis():
     fake = FakeRedis()
     with mock.patch("coldfront_utils.task_context.markers.broker_connection", return_value=fake):
         yield fake
 
 
 @pytest.fixture
-def expiries(redis):
+def expiries(fake_redis):
     """Each marker written, as (state, expiry in seconds)."""
     written = []
-    real_set = redis.set
+    real_set = fake_redis.set
 
     def record_set(key, value, ex=None):
         written.append((json.loads(value)["state"], ex))
         real_set(key, value, ex=ex)
 
-    redis.set = record_set
+    fake_redis.set = record_set
     return written
 
 
@@ -151,7 +169,7 @@ def report_in_flight():
 
 
 def queue_child():
-    return {"child": queue("report_in_flight")}
+    return {"child": queue_to_keeper("report_in_flight")}
 
 
 def do_nothing():
@@ -166,9 +184,9 @@ def fail_loudly():
 
 
 @pytest.mark.django_db
-def test_a_queued_task_has_a_marker(redis):
+def test_a_queued_task_has_a_marker(fake_redis):
     with acting_as("tphimm01"):
-        task_id = queue("report_in_flight", task_name="add_sf_tags_alloc_activate_2361")
+        task_id = queue_to_keeper("report_in_flight", task_name="add_sf_tags_alloc_activate_2361")
 
     [marker] = tasks_in_flight()
     assert marker["id"] == task_id
@@ -182,8 +200,8 @@ def test_a_queued_task_has_a_marker(redis):
 
 
 @pytest.mark.django_db
-def test_a_task_queued_inside_a_task_has_its_parent_as_group(redis, seen_when_queued):
-    parent = queue("queue_child")
+def test_a_task_queued_inside_a_task_has_its_parent_as_group(fake_redis, seen_when_queued):
+    parent = queue_to_keeper("queue_child")
     run_queued()
 
     child_marker = next(marker for marker in seen_when_queued[1].values() if marker["id"] != parent)
@@ -193,7 +211,7 @@ def test_a_task_queued_inside_a_task_has_its_parent_as_group(redis, seen_when_qu
 @pytest.mark.django_db
 def test_a_queued_marker_lasts_a_day(expiries):
     """A task can wait in a backed-up queue for a long time, and should stay visible while it does."""
-    queue("report_in_flight")
+    queue_to_keeper("report_in_flight")
 
     assert expiries == [("queued", 24 * 60 * 60)]
 
@@ -202,11 +220,11 @@ def test_a_queued_marker_lasts_a_day(expiries):
 
 
 @pytest.mark.django_db
-def test_a_running_task_sees_itself_running(redis):
-    task_id = queue("report_in_flight")
+def test_a_running_task_sees_itself_running(fake_redis):
+    task_id = queue_to_keeper("report_in_flight")
     run_queued()
 
-    [marker] = Task.objects.get(id=task_id).result["in_flight"]
+    [marker] = task_result(task_id)["in_flight"]
     assert marker["id"] == task_id
     assert marker["state"] == "running"
     assert marker["started"]
@@ -216,16 +234,25 @@ def test_a_running_task_sees_itself_running(redis):
 @pytest.mark.django_db
 def test_a_running_marker_expires_after_the_tasks_timeout(expiries):
     """The worker takes the timeout out of the package before the task starts, so it's kept from queuing."""
-    queue("report_in_flight", timeout=30)
+    queue_to_keeper("report_in_flight", timeout=30)
     run_queued()
 
     assert ("running", 30 + markers.RUNNING_MARKER_MARGIN_SECONDS) in expiries
 
 
 @pytest.mark.django_db
+def test_a_fractional_timeout_is_rounded_up(expiries):
+    """Redis takes whole seconds only."""
+    queue_to_keeper("report_in_flight", timeout=30.5)
+    run_queued()
+
+    assert ("running", 31 + markers.RUNNING_MARKER_MARGIN_SECONDS) in expiries
+
+
+@pytest.mark.django_db
 def test_a_task_without_a_timeout_uses_the_clusters(expiries):
     with mock.patch("coldfront_utils.task_context.markers.Conf.TIMEOUT", 120):
-        queue("report_in_flight")
+        queue_to_keeper("report_in_flight")
         run_queued()
 
     assert ("running", 120 + markers.RUNNING_MARKER_MARGIN_SECONDS) in expiries
@@ -234,7 +261,7 @@ def test_a_task_without_a_timeout_uses_the_clusters(expiries):
 @pytest.mark.django_db
 def test_a_task_with_no_timeout_anywhere_runs_for_up_to_a_day(expiries):
     with mock.patch("coldfront_utils.task_context.markers.Conf.TIMEOUT", None):
-        queue("report_in_flight")
+        queue_to_keeper("report_in_flight")
         run_queued()
 
     assert ("running", markers.QUEUED_MARKER_SECONDS) in expiries
@@ -244,36 +271,80 @@ def test_a_task_with_no_timeout_anywhere_runs_for_up_to_a_day(expiries):
 
 
 @pytest.mark.django_db
-def test_a_finished_task_leaves_nothing_in_flight(redis):
-    queue("report_in_flight")
+def test_a_finished_task_leaves_nothing_in_flight(fake_redis):
+    queue_to_keeper("report_in_flight")
     run_queued()
 
     assert tasks_in_flight() == []
-    assert redis.smembers(markers.in_flight_key()) == set()
-    assert redis.values == {}
+    assert fake_redis.smembers(markers.IN_FLIGHT_KEY) == set()
+    assert fake_redis.values == {}
 
 
 @pytest.mark.django_db
-def test_a_failed_task_leaves_nothing_in_flight(redis):
-    task_id = queue("fail_loudly")
+def test_a_failed_task_leaves_nothing_in_flight(fake_redis):
+    task_id = queue_to_keeper("fail_loudly")
     run_queued()
 
     assert not Task.objects.get(id=task_id).success
     assert tasks_in_flight() == []
 
 
-def test_an_id_whose_marker_has_expired_is_dropped(redis):
+def test_an_id_whose_marker_has_expired_is_dropped(fake_redis):
     """A worker killed mid-task never clears its marker; Redis expires it, and the set is tidied on read."""
-    redis.sadd(markers.in_flight_key(), "0f3a9c")
+    fake_redis.sadd(markers.IN_FLIGHT_KEY, "0f3a9c")
 
     assert tasks_in_flight() == []
-    assert redis.smembers(markers.in_flight_key()) == set()
+    assert fake_redis.smembers(markers.IN_FLIGHT_KEY) == set()
 
 
-def test_tasks_in_flight_come_oldest_first(redis):
+@pytest.mark.django_db
+def test_a_task_django_q_cant_queue_leaves_nothing_in_flight(fake_redis):
+    """Its package can't be pickled, so async_task raises after pre_enqueue, and the task never runs."""
+    with (
+        mock.patch.object(markers, "mark_queued", wraps=markers.mark_queued) as mark_queued,
+        pytest.raises((pickle.PicklingError, AttributeError), match="pickle"),
+    ):
+        queue_to_keeper("report_in_flight", callback=lambda: None)
+
+    assert mark_queued.called
+    assert tasks_in_flight() == []
+    assert keeper.packages == []
+
+
+@pytest.mark.django_db
+def test_a_task_for_another_cluster_is_listed_with_the_rest(fake_redis):
+    """Markers are kept per Redis database, not per cluster: whichever cluster runs it clears it."""
+    task_id = queue_to_keeper("report_in_flight", cluster="long")
+
+    assert [marker["id"] for marker in tasks_in_flight()] == [task_id]
+
+    with mock.patch("coldfront_utils.task_context.markers.Conf.CLUSTER_NAME", "long"):
+        run_queued()
+    assert tasks_in_flight() == []
+    assert fake_redis.values == {}
+
+
+def test_markers_are_read_from_a_connection_that_decodes_responses():
+    decoding = FakeRedis(decode_responses=True)
+    with mock.patch("coldfront_utils.task_context.markers.broker_connection", return_value=decoding):
+        decoding.set(markers.marker_key("a"), json.dumps({"id": "a", "queued": "2026-12-14T10:00:00"}))
+        decoding.sadd(markers.IN_FLIGHT_KEY, "a")
+
+        assert [marker["id"] for marker in tasks_in_flight()] == ["a"]
+
+
+def test_an_unreadable_marker_is_skipped_and_the_rest_are_listed(fake_redis):
+    fake_redis.set(markers.marker_key("good"), json.dumps({"id": "good", "queued": "2026-12-14T10:00:00"}))
+    fake_redis.set(markers.marker_key("bad"), "not json")
+    fake_redis.sadd(markers.IN_FLIGHT_KEY, "good", "bad")
+
+    assert [marker["id"] for marker in tasks_in_flight()] == ["good"]
+
+
+def test_tasks_in_flight_come_oldest_first(fake_redis):
     for task_id, queued in [("b", "2026-12-14T10:05:00"), ("a", "2026-12-14T10:00:00")]:
-        redis.set(markers.marker_key(task_id), json.dumps({"id": task_id, "queued": queued}))
-        redis.sadd(markers.in_flight_key(), task_id)
+        fake_redis.set(markers.marker_key(task_id), json.dumps({"id": task_id, "queued": queued}))
+        fake_redis.sadd(markers.IN_FLIGHT_KEY, task_id)
 
     assert [marker["id"] for marker in tasks_in_flight()] == ["a", "b"]
 
@@ -282,19 +353,19 @@ def test_tasks_in_flight_come_oldest_first(redis):
 
 
 @pytest.mark.django_db
-def test_a_cached_task_has_no_marker(redis):
-    queue("report_in_flight", cached=60)
+def test_a_cached_task_has_no_marker(fake_redis):
+    queue_to_keeper("report_in_flight", cached=60)
 
     assert tasks_in_flight() == []
 
 
 @pytest.mark.django_db
-def test_a_sync_task_has_no_marker(redis):
+def test_a_sync_task_has_no_marker(fake_redis):
     """It runs inline where it's queued and never waits in the broker; every plugin's tests run tasks so."""
     task_id = async_task(f"{HERE}.report_in_flight", sync=True)
 
-    assert Task.objects.get(id=task_id).result["in_flight"] == []
-    assert redis.values == {}
+    assert task_result(task_id)["in_flight"] == []
+    assert fake_redis.values == {}
 
 
 @pytest.mark.django_db
@@ -308,29 +379,26 @@ def test_a_sync_task_never_asks_for_the_broker():
 @pytest.mark.django_db
 def test_without_a_redis_broker_there_are_no_markers():
     with mock.patch("coldfront_utils.task_context.markers.broker_connection", return_value=None):
-        task_id = queue("report_in_flight")
+        task_id = queue_to_keeper("report_in_flight")
         assert tasks_in_flight() == []
         run_queued()
 
-    assert Task.objects.get(id=task_id).result["in_flight"] == []
+    assert task_result(task_id)["in_flight"] == []
 
 
 @pytest.mark.django_db
 def test_a_task_still_runs_when_redis_fails():
     """The receivers in the worker are sent with send(): an error there would stop the worker."""
     with mock.patch("coldfront_utils.task_context.markers.broker_connection", return_value=BrokenRedis()):
-        task_id = queue("report_in_flight")
+        task_id = queue_to_keeper("report_in_flight")
         run_queued()
         assert tasks_in_flight() == []
 
     assert Task.objects.get(id=task_id).success
 
 
-def test_marker_keys_cant_collide_with_the_queue():
-    from django_q.brokers import get_broker
-
-    list_key = get_broker().list_key
-    assert markers.in_flight_key() != list_key
-    assert markers.marker_key("0f3a9c") != list_key
-    assert markers.in_flight_key().startswith(f"{list_key}:")
-    assert markers.marker_key("0f3a9c").startswith(f"{list_key}:")
+def test_marker_keys_cant_collide_with_django_qs_own():
+    """Its queues are django_q:<cluster>:q, and its cluster stats sit beneath django_q:<prefix>:cluster,
+    so even a cluster named task_context can't clash."""
+    assert markers.IN_FLIGHT_KEY == "django_q:task_context:in_flight"
+    assert markers.marker_key("0f3a9c") == "django_q:task_context:marker:0f3a9c"

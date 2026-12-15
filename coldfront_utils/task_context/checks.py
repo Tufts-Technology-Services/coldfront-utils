@@ -12,20 +12,26 @@ from .broker import broker_is_redis
 
 
 def save_limit_warning() -> str | None:
-    """The warning about django-q's save_limit, or None when it doesn't prune.
+    """The warning about django-q's save_limit, or None when it's 0, keeping every task.
 
     This is the one place the words live: the system check uses it, and so can a page that shows
     runs.
     """
     limit = Conf.SAVE_LIMIT
-    if limit <= 0:
+    if limit == 0:
         return None
-    text = (
-        f"django-q's save_limit is {limit}, so once {limit} successful tasks are saved, each new one "
-        "deletes the oldest. It deletes tasks one at a time, not whole runs, so it can delete the task "
-        "that started a run and keep the tasks it queued, leaving them orphaned."
-    )
-    if Conf.SAVE_LIMIT_PER == "group":
+    if limit < 0:
+        text = (
+            f"django-q's save_limit is {limit}, so successful tasks aren't saved at all: a run shows only "
+            "its failures, which appear without the tasks that queued them."
+        )
+    else:
+        text = (
+            f"django-q's save_limit is {limit}, so once {limit} successful tasks are saved, each new one "
+            "deletes the oldest. It deletes tasks one at a time, not whole runs, so it can delete the task "
+            "that started a run and keep the tasks it queued, leaving them orphaned."
+        )
+    if limit > 0 and Conf.SAVE_LIMIT_PER == "group":
         text += (
             ' And because save_limit_per is "group", each task\'s children are counted as a group of '
             f"their own, which rarely reaches {limit}, so runs are hardly ever pruned and the task "
@@ -37,7 +43,7 @@ def save_limit_warning() -> str | None:
 
 @django_checks.register()
 def check_save_limit(app_configs, **kwargs):
-    """W001: django-q prunes successful tasks one at a time, splitting runs."""
+    """W001: django-q prunes successful tasks one at a time, or saves none, splitting runs."""
     text = save_limit_warning()
     if text is None:
         return []
