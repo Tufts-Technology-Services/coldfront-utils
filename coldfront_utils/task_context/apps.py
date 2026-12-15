@@ -13,4 +13,4 @@ class TaskContextConfig(AppConfig):
     verbose_name = "Task context"
 
     def ready(self):
-        from . import receivers  # noqa: F401 -- connects them
+        from . import checks, receivers  # noqa: F401 -- registers the checks, connects the receivers
