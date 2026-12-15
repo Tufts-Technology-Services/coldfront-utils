@@ -1,4 +1,5 @@
 import pytest
+from django_q.signals import pre_enqueue
 
 from coldfront.core.test_helpers import factories as f
 
@@ -6,6 +7,20 @@ from coldfront_utils.allocation_request import register_request_section, section
 from coldfront_utils.allocation_request.views import AllocationRequestCreateView
 
 from .request_section_samples import BillingNoteSection, QuotaSection, billing_notes_saved, managed_project, requestable
+
+
+@pytest.fixture
+def packages():
+    """The packages of the tasks queued during a test, as the pre_enqueue receivers left them."""
+    seen = []
+
+    def record_package(sender, task, **kwargs):
+        seen.append(dict(task))
+
+    # connected after the app's own receivers, so it sees the package they stamped
+    pre_enqueue.connect(record_package, dispatch_uid="test-record-package")
+    yield seen
+    pre_enqueue.disconnect(dispatch_uid="test-record-package")
 
 
 @pytest.fixture

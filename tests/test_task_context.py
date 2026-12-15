@@ -6,7 +6,6 @@ that wants to see the worker take its user from the package, not from this proce
 package a different user from whoever is acting here.
 """
 
-from datetime import timedelta
 from types import SimpleNamespace
 from unittest import mock
 
@@ -14,9 +13,7 @@ import pytest
 from django.contrib.auth.models import AnonymousUser, User
 from django.test import RequestFactory
 from django.utils import timezone
-from django_q.conf import Conf
 from django_q.models import Schedule, Task
-from django_q.scheduler import scheduler
 from django_q.signals import pre_enqueue
 from django_q.tasks import async_chain, async_task
 from simple_history.models import HistoricalRecords
@@ -28,6 +25,8 @@ from coldfront_utils.task_context import ACTING_USER_ARGUMENT, acting_as, get_ac
 from coldfront_utils.task_context.middleware import ActingUserMiddleware
 from coldfront_utils.task_context.receivers import report_acting_user
 from coldfront_utils.tasks import RetryLater, reschedulable
+
+from .task_helpers import run_due_schedules
 
 LAB_SUMMARY = {"directory": "desjardinslab"}
 
@@ -124,20 +123,6 @@ def test_acting_as_puts_back_whoever_was_acting_before():
 
 
 # --- when a task is queued ---------------------------------------------------------------------
-
-
-@pytest.fixture
-def packages():
-    """The packages of the tasks queued during a test, as the pre_enqueue receivers left them."""
-    seen = []
-
-    def record_package(sender, task, **kwargs):
-        seen.append(dict(task))
-
-    # connected after the app's own receiver, so it sees the package that receiver stamped
-    pre_enqueue.connect(record_package, dispatch_uid="test-record-package")
-    yield seen
-    pre_enqueue.disconnect(dispatch_uid="test-record-package")
 
 
 @pytest.mark.django_db
@@ -296,9 +281,7 @@ def test_a_retry_runs_for_whoever_the_first_run_ran_for(fresh_runs):
 
     retry = Schedule.objects.get()
     assert f"'{ACTING_USER_ARGUMENT}': 'tphimm01'" in retry.kwargs
-    Schedule.objects.update(next_run=timezone.now() - timedelta(minutes=1))
-    with mock.patch.object(Conf, "SYNC", True):
-        scheduler()
+    run_due_schedules()
 
     assert fresh_runs == ["tphimm01", "tphimm01"]
     assert Task.objects.get(func="tests.test_task_context.wait_for_lab_volume").result == {
@@ -402,7 +385,9 @@ def test_the_worker_takes_the_keyword_out_of_a_task_queued_without_the_receiver(
         }
     )
 
-    task = Task.objects.get(id=_sync(package))
+    # not marked sync, so the markers would reach for a Redis these tests don't have
+    with mock.patch("coldfront_utils.task_context.markers.broker_connection", return_value=None):
+        task = Task.objects.get(id=_sync(package))
 
     assert task.success is True
     assert task.result == {"seen": "tphimm01", "acting_user": "tphimm01"}

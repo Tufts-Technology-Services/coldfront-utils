@@ -15,16 +15,20 @@ from types import SimpleNamespace
 
 from django.contrib.auth import get_user_model
 from django.dispatch import receiver
-from django_q.signals import post_execute_in_worker, pre_enqueue, pre_execute
+from django_q.signals import post_execute, post_execute_in_worker, pre_enqueue, pre_execute
 from simple_history.models import HistoricalRecords
 from simple_history.signals import pre_create_historical_record
 
+from . import markers
 from .context import (
     ACTING_USER_ARGUMENT,
+    current_task_id,
     get_acting_username,
     get_impersonated_username,
     reset_acting_username,
+    reset_current_task_id,
     set_acting_username,
+    set_current_task_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -40,6 +44,51 @@ _NOTHING = object()
 # sync=True): the inner task's receivers run between the outer task's, and must neither overwrite
 # nor clear the outer task's state. Each entry is removed when its task has run.
 _running_tasks = {}
+
+# The token that puts back the running task's id from before each task ran, by task id. Kept per
+# task for the same reason as _running_tasks.
+_task_id_tokens = {}
+
+
+@receiver(pre_enqueue, dispatch_uid="coldfront_utils.task_context.place_beneath_running_task")
+def place_beneath_running_task(sender, task, **kwargs):
+    """Give a task queued while another runs that task's id as its group, unless it has a group.
+
+    That puts the task beneath the one that queued it on the task report: its parent is the task
+    whose id is its group. Only a task without a group of its own: a group the caller gave, such as a
+    chain's, is never replaced, so django-q's own reading of groups (a Chain's results, count_group)
+    still sees only what was put in them. A cached task is left alone too: django-q keeps a cached
+    task's group as a list in the cache, and its result never reaches the Task table the report reads.
+
+    Sent where the task is queued, perhaps a web request: a failure is logged, and the task is
+    queued without a group.
+    """
+    try:
+        running = current_task_id()
+        if running is not None and not task.get("group") and not task.get("cached"):
+            task["group"] = running
+    except Exception:
+        logger.exception(f"Couldn't place {task.get('name')} beneath the task that queued it")
+
+
+@receiver(pre_execute, dispatch_uid="coldfront_utils.task_context.start_running_task")
+def start_running_task(sender, func, task, **kwargs):
+    """Make the task the running one while it runs, for current_task_id()."""
+    try:
+        _task_id_tokens[task.get("id")] = set_current_task_id(task.get("id"))
+    except Exception:
+        logger.exception(f"Couldn't record {task.get('name')} as the running task")
+
+
+@receiver(post_execute_in_worker, dispatch_uid="coldfront_utils.task_context.stop_running_task")
+def stop_running_task(sender, func, task, **kwargs):
+    """Put back whichever task was running before this one: the outer task, for one run inline."""
+    token = _task_id_tokens.pop(task.get("id"), None)
+    try:
+        if token is not None:
+            reset_current_task_id(token)
+    except Exception:
+        logger.exception(f"Couldn't stop recording {task.get('name')} as the running task")
 
 
 def _given_acting_user(arguments):
@@ -166,3 +215,23 @@ def note_who_is_signed_in_as(sender, instance, history_instance, **kwargs):
         history_instance.history_change_reason = reason
     except Exception:
         logger.exception("Couldn't record who the acting user was signed in as on a history row")
+
+
+# The in-flight markers' receivers come last, so a queued marker has the group and acting user the
+# receivers above stamp on the package, and a running one the user restore_acting_user takes out.
+
+
+@receiver(pre_enqueue, dispatch_uid="coldfront_utils.task_context.mark_task_queued")
+def mark_task_queued(sender, task, **kwargs):
+    markers.mark_queued(task)
+
+
+@receiver(pre_execute, dispatch_uid="coldfront_utils.task_context.mark_task_running")
+def mark_task_running(sender, func, task, **kwargs):
+    markers.mark_running(task)
+
+
+@receiver(post_execute, dispatch_uid="coldfront_utils.task_context.clear_finished_task")
+def clear_finished_task(sender, task, **kwargs):
+    """Sent by the monitor once it has saved the task, timed out or not, so the report never loses it."""
+    markers.clear_marker(task)
