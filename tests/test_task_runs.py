@@ -94,10 +94,10 @@ def test_each_task_goes_beneath_the_task_that_queued_it():
 
 
 @pytest.mark.django_db
-def test_a_task_queued_outside_a_task_gets_no_group(packages):
+def test_a_task_queued_outside_a_task_gets_no_group(queued_packages):
     async_task(f"{HERE}.report_task_id", sync=True)
 
-    assert "group" not in packages[0]
+    assert "group" not in queued_packages[0]
 
 
 @pytest.mark.django_db
@@ -108,11 +108,11 @@ def test_a_group_the_caller_gives_is_kept():
 
 
 @pytest.mark.django_db
-def test_a_cached_task_is_left_without_a_group(packages):
+def test_a_cached_task_is_left_without_a_group(queued_packages):
     """django-q keeps a cached task's group as a list in the cache, and the report never sees it."""
     async_task(f"{HERE}.queue_cached_child", sync=True)
 
-    child_package = packages[1]
+    child_package = queued_packages[1]
     assert child_package["cached"] == 60
     assert "group" not in child_package
 

@@ -9,14 +9,9 @@ apps are, task_context and allocation_request, below.
 
 from pathlib import Path
 
-from coldfront.config.settings import *  # noqa: F403
-
-DATABASES = {
-    "default": {
-        "ENGINE": "django.db.backends.sqlite3",
-        "NAME": ":memory:",
-    }
-}
+# ColdFront's settings with an in-memory database, a fast hasher, and mail and the cache kept in process:
+# the same base the plugins' test settings use
+from coldfront_utils.testing.settings import *  # noqa: F403
 
 # The parts of coldfront_utils that are Django apps: task_context connects its receivers, and
 # allocation_request makes ColdFront's request page use its form.
@@ -24,11 +19,3 @@ INSTALLED_APPS += ["coldfront_utils.task_context", "coldfront_utils.allocation_r
 
 # Card templates for the sample sections in tests/test_allocation_request.py, as a plugin would ship.
 TEMPLATES[0]["DIRS"] = [*TEMPLATES[0]["DIRS"], str(Path(__file__).resolve().parent / "templates")]  # noqa: F405
-
-# ttl_cache stores through django.core.cache; keep that in process and private to each test run.
-CACHES = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
-
-# Keep tests fast and hermetic.
-DEBUG = False
-PASSWORD_HASHERS = ["django.contrib.auth.hashers.MD5PasswordHasher"]
-EMAIL_BACKEND = "django.core.mail.backends.locmem.EmailBackend"

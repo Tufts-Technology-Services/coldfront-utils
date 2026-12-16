@@ -25,8 +25,7 @@ from coldfront_utils.task_context import ACTING_USER_ARGUMENT, acting_as, get_ac
 from coldfront_utils.task_context.middleware import ActingUserMiddleware
 from coldfront_utils.task_context.receivers import report_acting_user
 from coldfront_utils.tasks import RetryLater, reschedulable
-
-from .task_helpers import run_due_schedules
+from coldfront_utils.testing.tasks import run_due_schedules
 
 LAB_SUMMARY = {"directory": "desjardinslab"}
 
@@ -126,20 +125,20 @@ def test_acting_as_puts_back_whoever_was_acting_before():
 
 
 @pytest.mark.django_db
-def test_a_task_queued_while_someone_acts_carries_them(packages):
+def test_a_task_queued_while_someone_acts_carries_them(queued_packages):
     with acting_as("tphimm01"):
         task_id = async_task("tests.test_task_context.return_lab_summary", sync=True)
 
-    assert packages[0]["acting_user"] == "tphimm01"
+    assert queued_packages[0]["acting_user"] == "tphimm01"
     assert Task.objects.get(id=task_id).result == {"directory": "desjardinslab", "acting_user": "tphimm01"}
 
 
 @pytest.mark.django_db
-def test_a_task_queued_with_nobody_acting_says_so(packages):
+def test_a_task_queued_with_nobody_acting_says_so(queued_packages):
     """A scheduled run, say: its result names nobody, which is itself worth seeing."""
     task_id = async_task("tests.test_task_context.return_lab_summary", sync=True)
 
-    assert packages[0]["acting_user"] is None
+    assert queued_packages[0]["acting_user"] is None
     assert Task.objects.get(id=task_id).result == {"directory": "desjardinslab", "acting_user": None}
 
 
@@ -207,11 +206,11 @@ def test_a_task_acts_as_the_user_in_its_package(package_user):
 
 
 @pytest.mark.django_db
-def test_a_task_queued_by_a_task_carries_its_user(packages):
+def test_a_task_queued_by_a_task_carries_its_user(queued_packages):
     with acting_as("tphimm01"):
         async_task("tests.test_task_context.queue_lab_summary", sync=True)
 
-    assert [package["acting_user"] for package in packages] == ["tphimm01", "tphimm01"]
+    assert [package["acting_user"] for package in queued_packages] == ["tphimm01", "tphimm01"]
 
 
 @pytest.mark.django_db

@@ -262,13 +262,13 @@ class TestHistoryWhileSignedInAsSomeone:
 
 
 @pytest.mark.django_db
-def test_a_task_queued_while_signed_in_as_someone_carries_the_administrator(admin, pi, packages):
+def test_a_task_queued_while_signed_in_as_someone_carries_the_administrator(admin, pi, queued_packages):
     def view(request):
         async_task("tests.test_task_context.return_lab_name", sync=True)
 
     ActingUserMiddleware(view)(signed_in_as(pi, admin))
 
-    assert [package["acting_user"] for package in packages] == ["rdms_admin"]
+    assert [package["acting_user"] for package in queued_packages] == ["rdms_admin"]
 
 
 def test_projects_are_the_models_these_tests_write_history_for():
