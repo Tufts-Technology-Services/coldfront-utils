@@ -85,7 +85,7 @@ class AllocationExtension(ApiExtension):
 KINDS = {"person": PersonExtension, "project": ProjectExtension, "allocation": AllocationExtension}
 
 
-def register_api_extension(extension_class):
+def register_api_extension(extension_class):  # noqa: C901 - a straight run of validation guards
     """Register an extension class, so the API serves it. Returns the class, so it can be used as a
     decorator. Raises ImproperlyConfigured for a class that isn't a subclass of exactly one of the
     three kinds, that doesn't implement allows() and summary(), whose name isn't a URL segment of
