@@ -5,7 +5,7 @@ import inspect
 from django.core.cache import cache
 
 
-def ttl_cache(timeout=5 * 60):
+def ttl_cache(timeout=5 * 60):  # noqa: C901 - a decorator; ruff counts its closures in
     """Cache a function's results in Django's cache framework. Defaults to a 5 minute timeout.
 
     Results are keyed by the function's module and qualified name and by its arguments, so
@@ -20,7 +20,7 @@ def ttl_cache(timeout=5 * 60):
     caller knows the cached result is out of date.
     """
 
-    def decorator(func):
+    def decorator(func):  # noqa: C901 - its closures are counted in
         key_prefix = f"ttl_cache:{func.__module__}.{func.__qualname__}:"
         signature = inspect.signature(func)
 

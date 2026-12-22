@@ -95,7 +95,7 @@ class Rescheduled(dict):
     """
 
 
-def reschedulable(*, retry_on: tuple = (), retries: int = 5, wait: int = 5, q_options=None):
+def reschedulable(*, retry_on: tuple = (), retries: int = 5, wait: int = 5, q_options=None):  # noqa: C901 - a decorator; ruff counts its closures in
     """Decorate a django-q task so that it runs again later when it can't finish yet.
 
     The task runs again, `wait` minutes later and at most `retries` times, when its body raises
